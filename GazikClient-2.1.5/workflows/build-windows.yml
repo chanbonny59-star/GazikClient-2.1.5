@@ -1,0 +1,113 @@
+name: Build GazikClient for Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.12
+
+      - name: Build GazikClient Fabric mod
+        working-directory: gazikclient-fabric-mod
+        run: gradle build
+
+      - name: Prepare and verify bundled mods
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force 'dist-mod/mods' | Out-Null
+
+          $gazikJars = @(Get-ChildItem -Path 'gazikclient-fabric-mod/build/libs' -Filter 'GazikClient-Mod-*.jar' -File |
+            Where-Object { $_.Name -notlike '*-sources.jar' })
+          if ($gazikJars.Count -lt 1) {
+            Write-Host 'Zawartość build/libs:'
+            Get-ChildItem -Path 'gazikclient-fabric-mod/build/libs' -ErrorAction SilentlyContinue | Format-Table Name, Length
+            throw 'BRAK GazikClient-Mod.jar — nie można tworzyć Artifactu.'
+          }
+          Copy-Item $gazikJars[0].FullName 'dist-mod/mods/GazikClient-Mod.jar' -Force
+
+          $versionsUrl = 'https://api.modrinth.com/v2/project/fabric-api/version?game_versions=%5B%221.21.4%22%5D&loaders=%5B%22fabric%22%5D'
+          $versions = @(Invoke-RestMethod -Uri $versionsUrl -Headers @{ 'User-Agent' = 'GazikClient/2.1.4 (GitHub Actions)' })
+          if ($versions.Count -lt 1) {
+            throw 'Modrinth nie zwrócił Fabric API dla Minecraft 1.21.4.'
+          }
+          $version = $versions | Sort-Object date_published -Descending | Select-Object -First 1
+          $file = $version.files | Where-Object { $_.primary } | Select-Object -First 1
+          if (-not $file) { $file = $version.files | Select-Object -First 1 }
+          if (-not $file -or -not $file.url -or -not $file.filename) {
+            throw 'Nie udało się ustalić pliku Fabric API z Modrinth.'
+          }
+          Invoke-WebRequest -Uri $file.url -OutFile (Join-Path 'dist-mod/mods' $file.filename)
+
+          $gazik = Get-Item 'dist-mod/mods/GazikClient-Mod.jar' -ErrorAction Stop
+          $api = @(Get-ChildItem -Path 'dist-mod/mods' -Filter 'fabric-api*.jar' -File)
+          if ($api.Count -lt 1) { throw 'BRAK Fabric API JAR po pobraniu.' }
+
+          Write-Host 'POTWIERDZONE PLIKI MODÓW:'
+          Get-ChildItem -Path 'dist-mod/mods' -Filter '*.jar' -File | Format-Table Name, Length
+          if ($gazik.Length -lt 1000) { throw 'GazikClient-Mod.jar jest podejrzanie mały.' }
+          if ($api[0].Length -lt 1000) { throw 'Fabric API JAR jest podejrzanie mały.' }
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install launcher dependencies
+        run: npm install
+
+      - name: Build Windows launcher
+        run: npm run dist:win -- --publish never
+
+      - name: Assemble and verify download package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force 'artifact/mods' | Out-Null
+
+          $exes = @(Get-ChildItem -Path 'release' -Filter '*.exe' -File)
+          if ($exes.Count -lt 1) { throw 'Nie znaleziono EXE w folderze release.' }
+          $installer = $exes | Where-Object { $_.Name -notlike '*-uninstaller.exe' } | Select-Object -First 1
+          if (-not $installer) { throw 'Nie znaleziono instalatora GazikClient EXE.' }
+          Copy-Item $installer.FullName 'artifact/GazikClient-Setup.exe' -Force
+
+          Copy-Item 'dist-mod/mods/GazikClient-Mod.jar' 'artifact/mods/GazikClient-Mod.jar' -Force
+          $apiFiles = @(Get-ChildItem -Path 'dist-mod/mods' -Filter 'fabric-api*.jar' -File)
+          if ($apiFiles.Count -lt 1) { throw 'Nie ma Fabric API do skopiowania do Artifactu.' }
+          foreach ($api in $apiFiles) {
+            Copy-Item $api.FullName (Join-Path 'artifact/mods' $api.Name) -Force
+          }
+
+          Write-Host 'ZAWARTOŚĆ GOTOWEGO ARTIFACTU:'
+          Get-ChildItem -Path 'artifact' -Recurse -File | Format-Table FullName, Length
+          if (-not (Test-Path 'artifact/GazikClient-Setup.exe')) { throw 'Brak instalatora w Artifact.' }
+          if (-not (Test-Path 'artifact/mods/GazikClient-Mod.jar')) { throw 'Brak GazikClient-Mod.jar w Artifact.' }
+          if (@(Get-ChildItem 'artifact/mods/fabric-api*.jar' -File).Count -lt 1) { throw 'Brak Fabric API w Artifact.' }
+
+      - name: Upload complete GazikClient package
+        uses: actions/upload-artifact@v4
+        with:
+          name: GazikClient-Windows-2.1.4
+          path: artifact/**
+          if-no-files-found: error
+          retention-days: 14
